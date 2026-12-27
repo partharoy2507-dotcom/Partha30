@@ -1,0 +1,115 @@
+name: Build B.O.D.I.C.A.T. APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      ORG_GRADLE_PROJECT_rnllamaBuildFromSource: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Works whether the project is at the repo root, in a subfolder,
+      # or was uploaded as a .zip file.
+      - name: Locate project and move it to the repo root
+        run: |
+          set -euo pipefail
+          find_project() {
+            find "$1" -name package.json -not -path '*/node_modules/*' -printf '%h\n' |
+              while read -r d; do
+                if [ -f "$d/yarn.lock" ] && [ -f "$d/android/gradlew" ]; then echo "$d"; fi
+              done | head -n 1
+          }
+          DIR=$(find_project .)
+          if [ -z "$DIR" ]; then
+            shopt -s nullglob
+            for z in *.zip; do unzip -q -o "$z" -d "$RUNNER_TEMP/src"; done
+            if [ -d "$RUNNER_TEMP/src" ]; then DIR=$(find_project "$RUNNER_TEMP/src"); fi
+          fi
+          if [ -z "$DIR" ]; then
+            echo "::error::No folder with package.json, yarn.lock and android/gradlew was found. Upload the whole project (or its zip) to the repository."
+            echo "Files in the repository:"
+            find . -maxdepth 3 -not -path './.git*'
+            exit 1
+          fi
+          echo "Project found in: $DIR"
+          if [ "$DIR" != "." ]; then cp -a "$DIR"/. "$GITHUB_WORKSPACE"/; fi
+
+          missing=0
+          for f in scripts/postinstall.sh scripts/verify-android-payload.js patches \
+                   android/gradle/wrapper/gradle-wrapper.jar android/app/debug.keystore \
+                   .github/actions/setup-hexagon-sdk/action.yml .github/actions/setup-ccache/action.yml; do
+            if [ ! -e "$f" ]; then echo "::error::Missing from the upload: $f"; missing=1; fi
+          done
+          [ "$missing" -eq 0 ]
+
+          # Uploading through the website or phone drops the "executable" flag
+          chmod +x android/gradlew scripts/*.sh
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.0'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Restore enriched-markdown native assets
+        run: INIT_CWD="$GITHUB_WORKSPACE" node node_modules/react-native-enriched-markdown/postinstall.mjs
+
+      - name: Derive rnllama variants
+        run: |
+          set -euo pipefail
+          VARIANTS=$(node scripts/verify-android-payload.js --print-variants)
+          echo "ORG_GRADLE_PROJECT_rnllamaVariants=$VARIANTS" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - uses: ./.github/actions/setup-hexagon-sdk
+      - uses: ./.github/actions/setup-ccache
+
+      - name: Placeholder google-services.json
+        run: |
+          cat > android/app/google-services.json << 'EOL'
+          {
+            "project_info": {"project_number": "000000000000", "project_id": "placeholder", "storage_bucket": "placeholder.appspot.com"},
+            "client": [{
+              "client_info": {"mobilesdk_app_id": "1:000000000000:android:0000000000000000", "android_client_info": {"package_name": "com.bodicat.app"}},
+              "api_key": [{"current_key": "placeholder-key"}]
+            }]
+          }
+          EOL
+
+      - name: Placeholder .env
+        run: |
+          cat > .env << 'EOL'
+          FIREBASE_FUNCTIONS_URL=https://placeholder.invalid
+          SUPABASE_URL=https://placeholder.supabase.co
+          SUPABASE_ANON_KEY=placeholder
+          PALSHUB_API_BASE_URL=https://placeholder.invalid
+          APP_URL=pocketpal://app
+          ENABLE_PALSHUB_INTEGRATION=false
+          ENABLE_AUTHENTICATION=false
+          ENABLE_OFFLINE_MODE=true
+          GOOGLE_IOS_CLIENT_ID=placeholder.apps.googleusercontent.com
+          GOOGLE_WEB_CLIENT_ID=placeholder.apps.googleusercontent.com
+          EOL
+
+      - name: Build APK (signed with the debug key, fine for your own phone)
+        working-directory: android
+        run: ./gradlew assembleProdRelease "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: B.O.D.I.C.A.T.-apk
+          path: android/app/build/outputs/apk/prod/release/*.apk
+          if-no-files-found: error
